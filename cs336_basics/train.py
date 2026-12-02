@@ -95,11 +95,13 @@ if __name__ == "__main__":
     args = parse_args()
 
     datapath = Path(args.data.datapath)
-    tokenizer_path = Path(datapath.with_suffix(".tokenizer"))
-    encoded_datapath = Path(datapath.with_suffix(".encoded"))
+    tokenizer_path = Path(datapath.with_suffix(f".{args.model.vocab_size}.tokenizer"))
+    encoded_datapath = Path(datapath.with_suffix(f".{args.model.vocab_size}.encoded"))
 
     val_datapath = Path(args.data.val_datapath)
-    val_encoded_datapath = Path(val_datapath.with_suffix(".encoded"))
+    val_encoded_datapath = Path(val_datapath.with_suffix(f".{args.model.vocab_size}.encoded"))
+
+    print(args)
 
     if not tokenizer_path.exists():
         logger.info("Tokenizer not found, training")
@@ -116,6 +118,7 @@ if __name__ == "__main__":
         tokenizer = Tokenizer.load(tokenizer_path)
         tokenizer.encode_file(val_datapath, val_encoded_datapath)
 
+    tokenizer = Tokenizer.load(tokenizer_path)
     run_id = args.log.run_id
 
     if not run_id:
@@ -132,6 +135,9 @@ if __name__ == "__main__":
         rope_theta=args.model.rope_theta,
         device=args.model.device,
     )
+
+    if args.model.device == "mps":
+        model = torch.compile(model, backend="aot_eager")
 
     optimizer = AdamW(
         params=model.parameters(),
@@ -172,18 +178,28 @@ if __name__ == "__main__":
         if step % args.log.save_every_n == 0 and step:
             save_checkpoint_dir(args, step, model, optimizer)
 
-        if step % args.log.run_validation_every_n == 0:
+        if step % args.log.run_validation_every_n == 0 and step:
             logger.info(f"Step[{step}] Running validation")
             val_loss = 0.0
             num_val_examples = 0
             with torch.no_grad():
                 model.eval()
+
                 for val_batch, val_targets in get_validation_batch_itr(
                     val_encoded_data, args.optimizer.batch_size, args.model.context_length, args.model.device
                 ):
                     val_loss_batch = loss_fn(model(val_batch), val_targets)
                     val_loss += val_loss_batch * val_batch.shape[0]
                     num_val_examples += val_batch.shape[0]
+
+                model.decode(
+                    torch.tensor(tokenizer.encode("Once upon a time, "), device=args.model.device),
+                    eos_token=tokenizer.eos_token_id(),
+                    tokenizer=tokenizer,
+                    temperature=1.0,
+                    top_p=0.01,
+                )
+
                 model.train()
 
             logger.info(f"Step[{step}] Val loss: {val_loss.item() / num_val_examples}")

@@ -59,6 +59,13 @@ class Tokenizer:
             else:
                 self.merge_index[token1] = {token2: i}
 
+    def eos_token_id(self):
+        if "<|endoftext|>" in self.special_tokens:
+            special_token_bytes = b"<|endoftext|>"
+            return self.ivocab[special_token_bytes]
+        else:
+            return -1
+
     def save(self, output_file):
         saved_state = {"vocab": self.vocab, "merges": self.merges, "special_tokens": self.special_tokens}
         with open(output_file, "wb") as f:
@@ -73,7 +80,7 @@ class Tokenizer:
 
     def encode_chunk(self, chunk: str | bytes):
         chunk_bytes = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-        if chunk in self.special_tokens:
+        if chunk_bytes in self.special_tokens_bytes:
             assert chunk_bytes in self.ivocab
             return [chunk_bytes]
         else:

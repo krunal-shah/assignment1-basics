@@ -120,6 +120,8 @@ def pretokenize_chunk(chunk: str | bytes, special_tokens: list[str | bytes], ret
         subchunk = chunk[start:end]
         process_subchunk(subchunk)
         if not return_dict:
+            if isinstance(end_special_token, bytes):
+                end_special_token = end_special_token.decode("utf-8", errors="replace")
             pretokenized_chunks.append(end_special_token)
         start = end + token_length
         end, token_length, end_special_token = find_min_match(chunk, special_tokens, start)

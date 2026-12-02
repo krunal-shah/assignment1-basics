@@ -1,5 +1,6 @@
 from einops import einsum, rearrange
 import torch
+from torch.distributions import Categorical
 
 
 class Linear(torch.nn.Module):
@@ -146,6 +147,7 @@ class TransformerLM(torch.nn.Module):
         super().__init__()
         self.embedding = Embedding(vocab_size, d_model, device=device)
         self.num_layers = num_layers
+        self.context_length = context_length
         self.rope = RotaryPositionEmbedding(
             theta=rope_theta, d_k=d_model // num_heads, max_seq_len=context_length, device=device
         )
@@ -166,6 +168,29 @@ class TransformerLM(torch.nn.Module):
         x = self.lm_head(self.norm(x))
         return x
 
+    @torch.no_grad
+    def decode(self, x, temperature=1.0, top_p=0.95, max_tokens=20, eos_token=0, tokenizer=None):
+        num_tokens_decoded = 0
+        while num_tokens_decoded < max_tokens and len(x) < self.context_length:
+            logits = self(x)[-1]
+            if temperature:
+                logits = logits / temperature
+                probabilities = softmax(logits, dim=0)
+                sorted_probs, indices = torch.sort(probabilities, dim=-1, descending=False)
+                sorted_cumsum_probs = torch.cumsum(sorted_probs, dim=-1)
+                sorted_filtered_probs = sorted_probs * (sorted_cumsum_probs > (1.0 - top_p))
+                probabilities[indices] = sorted_filtered_probs
+                sampled_index = Categorical(probs=probabilities).sample()
+            else:
+                sampled_index = torch.argmax(logits, dim=-1)
+            x = torch.cat((x, sampled_index.view(1)), dim=-1)
+            num_tokens_decoded += 1
+            if sampled_index == eos_token:
+                break
+        if tokenizer is not None:
+            print(f"{tokenizer.decode(x.detach().cpu().numpy())}")
+        return x
+
 
 def cross_entropy(logits, labels):
     if len(logits.shape) != len(labels.shape):
@@ -183,14 +208,29 @@ def cross_entropy(logits, labels):
 
 def save_checkpoint(model, optimizer, iteration, out):
     checkpoint = {}
-    checkpoint["model"] = model.state_dict()
+    model_state_dict = model.state_dict()
+    for key in list(model_state_dict.keys()):
+        if "_orig_mod." not in key:
+            continue
+        clean_key = key.replace("_orig_mod.", "")
+        model_state_dict[clean_key] = model_state_dict[key]
+        del model_state_dict[key]
+    checkpoint["model"] = model_state_dict
     checkpoint["optimizer"] = optimizer.state_dict()
     checkpoint["iteration"] = iteration
     torch.save(checkpoint, out)
 
 
-def load_checkpoint(src, model, optimizer):
+def load_checkpoint(src, model, optimizer=None):
     checkpoint = torch.load(src)
+    model_state_dict = checkpoint["model"]
+    for key in list(model_state_dict.keys()):
+        if "_orig_mod." not in key:
+            continue
+        clean_key = key.replace("_orig_mod.", "")
+        model_state_dict[clean_key] = model_state_dict[key]
+        del model_state_dict[key]
     model.load_state_dict(checkpoint["model"])
-    optimizer.load_state_dict(checkpoint["optimizer"])
+    if optimizer is not None:
+        optimizer.load_state_dict(checkpoint["optimizer"])
     return checkpoint["iteration"]
