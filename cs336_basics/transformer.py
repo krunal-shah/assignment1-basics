@@ -189,7 +189,7 @@ class TransformerLM(torch.nn.Module):
                 break
         if tokenizer is not None:
             print(f"{tokenizer.decode(x.detach().cpu().numpy())}")
-        return x
+        return x, tokenizer.decode(x.detach().cpu().numpy())
 
 
 def cross_entropy(logits, labels):

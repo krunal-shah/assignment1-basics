@@ -1,18 +1,21 @@
-import json
-import sys
-import torch
 import functools
-from datetime import datetime, UTC
-from zoneinfo import ZoneInfo
+import json
 import logging
+import sys
+import time
 from dataclasses import dataclass, field
-from jsonargparse import ArgumentParser, ActionConfigFile
+from datetime import UTC, datetime
 from pathlib import Path
-from cs336_basics.tokenizer import train_bpe, Tokenizer, get_training_batch, get_validation_batch_itr
-from cs336_basics.transformer import TransformerLM, cross_entropy, save_checkpoint
-from cs336_basics.optimizers import AdamW, gradient_clipping, cosine_lr_scheduler
-import numpy as np
+from zoneinfo import ZoneInfo
 
+import numpy as np
+import torch
+from jsonargparse import ActionConfigFile, ArgumentParser
+
+import wandb
+from cs336_basics.optimizers import AdamW, cosine_lr_scheduler, gradient_clipping
+from cs336_basics.tokenizer import Tokenizer, get_training_batch, get_validation_batch_itr, train_bpe
+from cs336_basics.transformer import TransformerLM, cross_entropy, save_checkpoint
 
 logging.basicConfig(
     stream=sys.stdout,
@@ -62,6 +65,7 @@ class LoggingConfig:
     save_every_n: int = 200
     log_loss_every_n: int = 2
     run_validation_every_n: int = 5
+    val_batch_size: int = 128
     save_filepath: str = "data/models/"
 
 
@@ -91,6 +95,14 @@ def save_checkpoint_dir(args, step, model, optimizer):
     logger.info("Checkpoint saved")
 
 
+def synchronize_device(args):
+    if torch.device(args.model.device).type == "mps":
+        torch.mps.synchronize()
+    elif torch.device(args.model.device).type == "cuda":
+        torch.cuda.synchronize()
+    return time.perf_counter()
+
+
 if __name__ == "__main__":
     args = parse_args()
 
@@ -102,6 +114,15 @@ if __name__ == "__main__":
     val_encoded_datapath = Path(val_datapath.with_suffix(f".{args.model.vocab_size}.encoded"))
 
     print(args)
+    run = wandb.init(
+        # Set the wandb entity where your project will be logged (generally your team name).
+        entity="ktgshah-paradisefalls-dev",
+        # Set the wandb project where this run will be logged.
+        project="cs336",
+        # Track hyperparameters and run metadata.
+        config=args.as_dict(),
+        name=args.log.run_id,
+    )
 
     if not tokenizer_path.exists():
         logger.info("Tokenizer not found, training")
@@ -159,7 +180,11 @@ if __name__ == "__main__":
     encoded_data = np.memmap(encoded_datapath, dtype=np.int32, mode="r")
     val_encoded_data = np.memmap(val_encoded_datapath, dtype=np.int32, mode="r")
 
-    for step in range(args.optimizer.num_steps):
+    generations_table = wandb.Table(columns=["step", "generation"])
+
+    training_start_time = time.perf_counter()
+
+    for step in range(1, args.optimizer.num_steps + 1):
         batch, targets = get_training_batch(
             encoded_data, args.optimizer.batch_size, args.model.context_length, args.model.device
         )
@@ -172,36 +197,64 @@ if __name__ == "__main__":
         optimizer.update_lr(lr_scheduled_value)
         optimizer.step()
 
+        tokens_processed = args.optimizer.batch_size * args.model.context_length * step
+
         if step % args.log.log_loss_every_n == 0:
-            logger.info(f"Step[{step}] Loss={loss.item()} LR={lr_scheduled_value}")
+            loss_value = loss.item()
+            run.log(
+                {
+                    "loss": loss_value,
+                    "train_time_s": time.perf_counter() - training_start_time,
+                    "tokens_processed": tokens_processed,
+                    "lr": lr_scheduled_value,
+                },
+                step=step,
+            )
+            logger.info(f"Step[{step}] Loss={loss_value} LR={lr_scheduled_value}")
 
         if step % args.log.save_every_n == 0 and step:
+            checkpoint_saving_start_time = synchronize_device(args)
             save_checkpoint_dir(args, step, model, optimizer)
+            training_start_time += time.perf_counter() - checkpoint_saving_start_time
 
         if step % args.log.run_validation_every_n == 0 and step:
             logger.info(f"Step[{step}] Running validation")
+            validation_start_time = synchronize_device(args)
             val_loss = 0.0
             num_val_examples = 0
             with torch.no_grad():
                 model.eval()
 
                 for val_batch, val_targets in get_validation_batch_itr(
-                    val_encoded_data, args.optimizer.batch_size, args.model.context_length, args.model.device
+                    val_encoded_data, args.log.val_batch_size, args.model.context_length, args.model.device
                 ):
                     val_loss_batch = loss_fn(model(val_batch), val_targets)
                     val_loss += val_loss_batch * val_batch.shape[0]
                     num_val_examples += val_batch.shape[0]
 
-                model.decode(
+                _, generation = model.decode(
                     torch.tensor(tokenizer.encode("Once upon a time, "), device=args.model.device),
                     eos_token=tokenizer.eos_token_id(),
                     tokenizer=tokenizer,
                     temperature=1.0,
                     top_p=0.01,
                 )
-
+                generations_table.add_data(step, generation)
                 model.train()
 
-            logger.info(f"Step[{step}] Val loss: {val_loss.item() / num_val_examples}")
+            val_loss_value = val_loss.item() / num_val_examples
+            run.log(
+                {
+                    "val_loss": val_loss_value,
+                    "tokens_processed": tokens_processed,
+                },
+                step=step,
+            )
 
-    save_checkpoint_dir(args, step, model, optimizer)
+            # adjust training start time to discount the time spent during validation
+            training_start_time += time.perf_counter() - validation_start_time
+
+            logger.info(f"Step[{step}] Val loss: {val_loss_value}")
+
+    run.log({"generations": generations_table})
+    run.finish()
